@@ -1,6 +1,6 @@
 export const ITEMS = ['Comida', 'Agua', 'Colchones', 'Ropa', 'Limpieza', 'Medicinas'];
 export const FRESH_MS = 3 * 60 * 60 * 1000; // después de 3 h, "llegó" pasa a "hace rato"
-export const CELL = 0.0016; // ~175 m: el tamaño de cada cuadro del mapa
+export const CELL = 0.0012; // ~130 m: el tamaño de cada cuadro del mapa
 export const MANTA = { center: [-0.9677, -80.7089], zoom: 13 };
 export const VIEWBOX = '-80.80,-0.90,-80.62,-1.03'; // para buscar solo dentro de Manta
 
@@ -90,4 +90,27 @@ export async function reversePlace(lat, lng) {
   } catch {
     return '';
   }
+}
+
+const BBOX = '-80.80,-1.03,-80.62,-0.90'; // minLon,minLat,maxLon,maxLat (Manta)
+
+// Sugerencias mientras se escribe (Photon, hecho para autocompletar sobre datos de OpenStreetMap)
+export async function suggestPlaces(q, signal) {
+  const url = `https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=7&lat=-0.9677&lon=-80.7089&bbox=${BBOX}`;
+  const res = await fetch(url, { signal });
+  if (!res.ok) throw new Error('suggest');
+  const data = await res.json();
+  const seen = new Set();
+  const out = [];
+  for (const f of data.features || []) {
+    const p = f.properties || {};
+    const name = p.name || [p.street, p.housenumber].filter(Boolean).join(' ');
+    if (!name) continue;
+    const detail = [p.name && p.street && p.street !== p.name ? p.street : '', p.district || p.locality || '', p.city || ''].filter(Boolean).join(', ');
+    const key = name + '|' + detail;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ id: key + out.length, name, detail, lat: f.geometry.coordinates[1], lng: f.geometry.coordinates[0] });
+  }
+  return out;
 }

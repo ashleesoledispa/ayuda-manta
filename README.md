@@ -4,10 +4,10 @@ Mapa en vivo para coordinar la ayuda a los damnificados por las inundaciones en 
 dónde **falta** ayuda y dónde **ya llegó**. Creada por Rotary Club de Manta Spondylus y Rotaract Club de Umiña.
 
 - Mapa real de Manta (OpenStreetMap, oscurecido; opcional: estilo oscuro de MapTiler con `VITE_MAPTILER_KEY`).
-- Cada cuadro del mapa mide ~175 m: se puede avisar de un sector exacto de un barrio.
+- Se avisa por sectores de ~130 m, y las zonas con aviso se pintan unidas y con forma suavizada.
 - Se avisa qué **llegó** y qué **falta** (comida, agua, colchones, ropa, limpieza, medicinas). La hora se guarda sola.
 - Filtros por tipo de ayuda, resumen del día y botón "Reportar aviso falso" (con 3 reportes el aviso se oculta).
-- Búsqueda de barrios y calles con Nominatim (OpenStreetMap), botón de "usar mi ubicación".
+- Buscador sobre el mapa con sugerencias mientras escribes (Photon, datos de OpenStreetMap), y botón de "usar mi ubicación".
 - Responsiva: computadora y celular.
 
 ## Probarla en tu computadora

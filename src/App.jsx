@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
+import polygonClipping from 'polygon-clipping';
 import {
-  ITEMS, MANTA, buildCells, kindFor, cellOf, cellKey, cellBounds,
-  timeFmt, agoFmt, isToday, searchPlaces, reversePlace
+  ITEMS, MANTA, CELL, buildCells, kindFor, cellOf, cellKey, cellBounds,
+  timeFmt, agoFmt, isToday, searchPlaces, suggestPlaces, reversePlace
 } from './lib.js';
 import { isLive, loadReports, addReport, flagReport, subscribe } from './data.js';
 
@@ -12,6 +13,19 @@ const COLORS = {
   old: { fill: '#c8922f', op: 0.6 }
 };
 const MAPTILER_KEY = import.meta.env.VITE_MAPTILER_KEY;
+// Redondea las esquinas de las zonas unidas para que se vean como manchas y no como cuadros
+function smooth(ring, rounds = 2) {
+  let pts = ring.slice(0, -1);
+  for (let k = 0; k < rounds; k++) {
+    const out = [];
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[i], b = pts[(i + 1) % pts.length];
+      out.push([a[0] * 0.75 + b[0] * 0.25, a[1] * 0.75 + b[1] * 0.25], [a[0] * 0.25 + b[0] * 0.75, a[1] * 0.25 + b[1] * 0.75]);
+    }
+    pts = out;
+  }
+  return [...pts, pts[0]];
+}
 const FLAG_KEY = 'ayuda-manta-flagged';
 const LAST_KEY = 'ayuda-manta-last-send';
 
@@ -37,7 +51,8 @@ export default function App() {
   const [sel, setSel] = useState(null); // { lat, lng, i, j }
   const [selName, setSelName] = useState('');
   const [q, setQ] = useState('');
-  const [results, setResults] = useState(null);
+  const [list, setList] = useState([]);
+  const [open, setOpen] = useState(false);
   const [searching, setSearching] = useState(false);
   const [showForm, setShowForm] = useState(false);
   const [toast, setToast] = useState('');
@@ -49,6 +64,7 @@ export default function App() {
   const map = useRef(null);
   const layer = useRef(null);
   const selLayer = useRef(null);
+  const markerLayer = useRef(null);
   const nameCache = useRef(new Map());
   const toastTimer = useRef(null);
   const selectRef = useRef(null);
@@ -70,7 +86,7 @@ export default function App() {
   const select = (lat, lng) => {
     const [i, j] = cellOf(lat, lng);
     setSel({ lat, lng, i, j });
-    setResults(null);
+    setOpen(false);
     const k = cellKey(i, j);
     if (nameCache.current.has(k)) { setSelName(nameCache.current.get(k)); return; }
     setSelName('');
@@ -99,6 +115,7 @@ export default function App() {
     L.control.zoom({ position: 'bottomright' }).addTo(m);
     layer.current = L.layerGroup().addTo(m);
     selLayer.current = L.layerGroup().addTo(m);
+    markerLayer.current = L.layerGroup().addTo(m);
     m.on('click', (e) => selectRef.current(e.latlng.lat, e.latlng.lng));
     map.current = m;
     const ro = new ResizeObserver(() => m.invalidateSize());
@@ -108,13 +125,22 @@ export default function App() {
 
   useEffect(() => {
     if (!layer.current) return;
-    layer.current.clearLayers();
-    for (const c of cellList) {
-      const col = COLORS[c.kind];
-      L.rectangle(cellBounds(c.i, c.j), col
-        ? { interactive: false, stroke: true, color: col.fill, weight: 1, opacity: 0.9, fillColor: col.fill, fillOpacity: col.op }
-        : { interactive: false, stroke: true, color: '#6b6b70', weight: 1, opacity: 0.5, fillColor: '#6b6b70', fillOpacity: 0.1 }
-      ).addTo(layer.current);
+    const g = layer.current;
+    g.clearLayers();
+    const styles = { none: { fill: '#6b6b70', op: 0.12 }, old: COLORS.old, ok: COLORS.ok, need: COLORS.need };
+    for (const kind of ['none', 'old', 'ok', 'need']) {
+      const polys = cellList.filter((c) => c.kind === kind).map((c) => {
+        const [[s0, w], [n, e]] = cellBounds(c.i, c.j);
+        return [[[w, s0], [e, s0], [e, n], [w, n], [w, s0]]];
+      });
+      if (!polys.length) continue;
+      let merged;
+      try { merged = polygonClipping.union(...polys); } catch { continue; }
+      const col = styles[kind];
+      L.geoJSON({ type: 'MultiPolygon', coordinates: merged.map((poly) => poly.map((r) => smooth(r))) }, {
+        interactive: false,
+        style: { color: col.fill, weight: kind === 'none' ? 1 : 2, opacity: kind === 'none' ? 0.35 : 0.95, fillColor: col.fill, fillOpacity: col.op, lineJoin: 'round' }
+      }).addTo(g);
     }
   }, [cellList]);
 
@@ -129,15 +155,32 @@ export default function App() {
     select(lat, lng);
   };
 
-  // ---------- búsqueda ----------
-  const onSearch = async (e) => {
-    e.preventDefault();
-    const text = q.trim();
-    if (!text) { setResults(null); return; }
+  // ---------- búsqueda (sugerencias mientras escribes) ----------
+  useEffect(() => {
+    const t = q.trim();
+    if (t.length < 3) { setList([]); setSearching(false); return; }
     setSearching(true);
-    try { setResults(await searchPlaces(text)); } catch { setResults([]); }
-    setSearching(false);
+    const ctrl = new AbortController();
+    const id = setTimeout(async () => {
+      try { setList(await suggestPlaces(t, ctrl.signal)); }
+      catch (e) {
+        if (e.name === 'AbortError') return;
+        try { setList(await searchPlaces(t)); } catch { setList([]); }
+      }
+      setSearching(false);
+    }, 300);
+    return () => { clearTimeout(id); ctrl.abort(); };
+  }, [q]);
+
+  const pick = (r) => {
+    setQ(r.name);
+    setList([]);
+    markerLayer.current?.clearLayers();
+    L.circleMarker([r.lat, r.lng], { radius: 8, color: '#ffffff', weight: 3, fillColor: '#000000', fillOpacity: 1, interactive: false }).addTo(markerLayer.current);
+    flyTo(r.lat, r.lng, 17);
+    setOpen(false);
   };
+  const clearSearch = () => { setQ(''); setList([]); setOpen(false); markerLayer.current?.clearLayers(); };
 
   const locate = () => {
     if (!navigator.geolocation) return flash('Tu navegador no permite usar la ubicación.');
@@ -191,33 +234,10 @@ export default function App() {
             <h1>Ayuda Manta</h1>
             <span className={`live ${isLive ? 'on' : ''}`}>{isLive ? 'En vivo' : 'Modo demostración'}</span>
           </div>
-          <form className="search" onSubmit={onSearch} role="search">
-            <label htmlFor="q" className="sr">Buscar barrio, sector o calle</label>
-            <input id="q" type="search" placeholder="Buscar barrio, sector o calle" value={q} onChange={(e) => setQ(e.target.value)} autoComplete="off" />
-            <button type="submit" aria-label="Buscar"><Icon d={ICONS.search} /></button>
-          </form>
         </header>
 
         <div className="body">
           {loadErr && <p className="warn">No se pudieron cargar los avisos. Revisa tu conexión e intenta de nuevo.</p>}
-
-          {results && !sel && (
-            <section>
-              <h2>Resultados</h2>
-              {searching && <p className="muted">Buscando…</p>}
-              {!searching && results.length === 0 && <p className="muted">No encontré ese lugar en Manta. Prueba con otro nombre o toca el mapa.</p>}
-              <ul className="list">
-                {results.map((r) => (
-                  <li key={r.id}>
-                    <button className="row" onClick={() => flyTo(r.lat, r.lng)}>
-                      <span className="rowmain"><strong>{r.name}</strong><span className="muted">{r.detail}</span></span>
-                      <Icon d={ICONS.pin} />
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            </section>
-          )}
 
           {sel && (
             <section className="detail">
@@ -261,7 +281,7 @@ export default function App() {
             </section>
           )}
 
-          {!sel && !results && (
+          {!sel && (
             <section>
               <div className="stats" aria-label="Resumen de hoy">
                 <div><strong>{stats.today}</strong><span>avisos hoy</span></div>
@@ -276,7 +296,7 @@ export default function App() {
               <ul className="list">
                 {rows.map((c) => (
                   <li key={c.key}>
-                    <button className="row" onClick={() => flyTo((c.i + 0.5) * 0.0016, (c.j + 0.5) * 0.0016, 17)}>
+                    <button className="row" onClick={() => flyTo((c.i + 0.5) * CELL, (c.j + 0.5) * CELL, 17)}>
                       <span className="rowmain">
                         <strong>{c.place || 'Sector sin nombre'}</strong>
                         <span className="muted">
@@ -289,7 +309,7 @@ export default function App() {
                   </li>
                 ))}
               </ul>
-              <p className="muted small hint">Toca cualquier lugar del mapa para ver o registrar un sector. Cada cuadro mide unos 175 metros.</p>
+              <p className="muted small hint">Toca cualquier lugar del mapa para ver o registrar un sector. Cada zona se marca de a unos 130 metros.</p>
             </section>
           )}
         </div>
@@ -304,6 +324,29 @@ export default function App() {
       <main className="mapwrap">
         <div id="map" ref={mapEl} aria-label="Mapa de Manta" />
         <div className="filters">
+          <div className="msearch">
+            <form onSubmit={(e) => { e.preventDefault(); if (list[0]) pick(list[0]); }} role="search">
+              <Icon d={ICONS.search} />
+              <label htmlFor="q" className="sr">Buscar un lugar, barrio o calle en Manta</label>
+              <input id="q" type="text" role="combobox" aria-expanded={open && q.trim().length >= 3} aria-controls="sugg" placeholder="Buscar un lugar, barrio o calle en Manta" value={q} onChange={(e) => { setQ(e.target.value); setOpen(true); }} onFocus={() => setOpen(true)} autoComplete="off" />
+              {q && <button type="button" className="clr" aria-label="Borrar búsqueda" onClick={clearSearch}><Icon d={ICONS.close} /></button>}
+            </form>
+            {open && q.trim().length >= 3 && (
+              <ul id="sugg" className="sugg">
+                {searching && list.length === 0 && <li className="note">Buscando…</li>}
+                {!searching && list.length === 0 && <li className="note">No encontré ese lugar. Prueba con otro nombre o toca el mapa.</li>}
+                {list.map((r) => (
+                  <li key={r.id}>
+                    <button type="button" onClick={() => pick(r)}>
+                      <Icon d={ICONS.pin} />
+                      <span><strong>{r.name}</strong><span className="muted">{r.detail}</span></span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+          <div className="chiprows">
           <div className="seg" role="group" aria-label="Qué mostrar en el mapa">
             <button className={mode === 'need' ? 'on need' : ''} aria-pressed={mode === 'need'} onClick={() => setMode('need')}>Dónde falta</button>
             <button className={mode === 'ok' ? 'on ok' : ''} aria-pressed={mode === 'ok'} onClick={() => setMode('ok')}>Dónde ya llegó</button>
@@ -314,6 +357,7 @@ export default function App() {
                 {it === 'all' ? 'Todo' : it}
               </button>
             ))}
+          </div>
           </div>
         </div>
         <button className="locate" onClick={locate} aria-label="Usar mi ubicación"><Icon d={ICONS.locate} size={20} /></button>
