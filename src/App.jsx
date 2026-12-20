@@ -1,0 +1,405 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import L from 'leaflet';
+import {
+  ITEMS, MANTA, buildCells, kindFor, cellOf, cellKey, cellBounds,
+  timeFmt, agoFmt, isToday, searchPlaces, reversePlace
+} from './lib.js';
+import { isLive, loadReports, addReport, flagReport, subscribe } from './data.js';
+
+const COLORS = {
+  need: { fill: '#ff5a5f', op: 0.55 },
+  ok: { fill: '#3ddc97', op: 0.5 },
+  old: { fill: '#f5b93a', op: 0.5 }
+};
+const FLAG_KEY = 'ayuda-manta-flagged';
+const LAST_KEY = 'ayuda-manta-last-send';
+
+const Icon = ({ d, size = 18 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d={d} />
+  </svg>
+);
+const ICONS = {
+  search: 'M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16zM21 21l-4.3-4.3',
+  pin: 'M12 21s7-6.2 7-11.5A7 7 0 0 0 5 9.5C5 14.8 12 21 12 21zM12 12a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z',
+  close: 'M6 6l12 12M18 6L6 18',
+  back: 'M15 5l-7 7 7 7',
+  locate: 'M12 2v4M12 18v4M2 12h4M18 12h4M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8z'
+};
+
+export default function App() {
+  const [reports, setReports] = useState([]);
+  const [loadErr, setLoadErr] = useState(false);
+  const [now, setNow] = useState(Date.now());
+  const [mode, setMode] = useState('need');
+  const [item, setItem] = useState('all');
+  const [sel, setSel] = useState(null); // { lat, lng, i, j }
+  const [selName, setSelName] = useState('');
+  const [q, setQ] = useState('');
+  const [results, setResults] = useState(null);
+  const [searching, setSearching] = useState(false);
+  const [showForm, setShowForm] = useState(false);
+  const [toast, setToast] = useState('');
+  const [flagged, setFlagged] = useState(() => {
+    try { return JSON.parse(localStorage.getItem(FLAG_KEY) || '[]'); } catch { return []; }
+  });
+
+  const mapEl = useRef(null);
+  const map = useRef(null);
+  const layer = useRef(null);
+  const selLayer = useRef(null);
+  const nameCache = useRef(new Map());
+  const toastTimer = useRef(null);
+  const selectRef = useRef(null);
+
+  // ---------- datos ----------
+  useEffect(() => {
+    loadReports().then(setReports).catch(() => setLoadErr(true));
+    const off = subscribe((r) => setReports((prev) => (prev.some((x) => x.id === r.id) ? prev : [r, ...prev])));
+    const tick = setInterval(() => setNow(Date.now()), 60000);
+    return () => { off(); clearInterval(tick); };
+  }, []);
+
+  const cells = useMemo(() => buildCells(reports), [reports]);
+  const cellList = useMemo(() => [...cells.values()].map((c) => ({ ...c, kind: kindFor(c, mode, item, now) })), [cells, mode, item, now]);
+
+  const selCell = sel ? cells.get(cellKey(sel.i, sel.j)) || null : null;
+
+  // ---------- mapa ----------
+  const select = (lat, lng) => {
+    const [i, j] = cellOf(lat, lng);
+    setSel({ lat, lng, i, j });
+    setResults(null);
+    const k = cellKey(i, j);
+    if (nameCache.current.has(k)) { setSelName(nameCache.current.get(k)); return; }
+    setSelName('');
+    reversePlace(lat, lng).then((n) => {
+      nameCache.current.set(k, n);
+      setSelName((cur) => (cur === '' ? n : cur));
+    });
+  };
+  selectRef.current = select;
+
+  useEffect(() => {
+    const m = L.map(mapEl.current, { zoomControl: false, minZoom: 11, maxZoom: 19, attributionControl: true })
+      .setView(MANTA.center, MANTA.zoom);
+    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+      subdomains: 'abcd',
+      maxZoom: 20,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>'
+    }).addTo(m);
+    L.control.zoom({ position: 'bottomright' }).addTo(m);
+    layer.current = L.layerGroup().addTo(m);
+    selLayer.current = L.layerGroup().addTo(m);
+    m.on('click', (e) => selectRef.current(e.latlng.lat, e.latlng.lng));
+    map.current = m;
+    const ro = new ResizeObserver(() => m.invalidateSize());
+    ro.observe(mapEl.current);
+    return () => { ro.disconnect(); m.remove(); };
+  }, []);
+
+  useEffect(() => {
+    if (!layer.current) return;
+    layer.current.clearLayers();
+    for (const c of cellList) {
+      const col = COLORS[c.kind];
+      L.rectangle(cellBounds(c.i, c.j), col
+        ? { interactive: false, stroke: true, color: col.fill, weight: 1, opacity: 0.9, fillColor: col.fill, fillOpacity: col.op }
+        : { interactive: false, stroke: true, color: '#6b6b70', weight: 1, opacity: 0.5, fillColor: '#6b6b70', fillOpacity: 0.1 }
+      ).addTo(layer.current);
+    }
+  }, [cellList]);
+
+  useEffect(() => {
+    if (!selLayer.current) return;
+    selLayer.current.clearLayers();
+    if (sel) L.rectangle(cellBounds(sel.i, sel.j), { interactive: false, color: '#ffffff', weight: 2, dashArray: '5 4', fill: false }).addTo(selLayer.current);
+  }, [sel]);
+
+  const flyTo = (lat, lng, zoom = 17) => {
+    map.current?.flyTo([lat, lng], Math.max(map.current.getZoom(), zoom), { duration: 0.8 });
+    select(lat, lng);
+  };
+
+  // ---------- búsqueda ----------
+  const onSearch = async (e) => {
+    e.preventDefault();
+    const text = q.trim();
+    if (!text) { setResults(null); return; }
+    setSearching(true);
+    try { setResults(await searchPlaces(text)); } catch { setResults([]); }
+    setSearching(false);
+  };
+
+  const locate = () => {
+    if (!navigator.geolocation) return flash('Tu navegador no permite usar la ubicación.');
+    navigator.geolocation.getCurrentPosition(
+      (p) => flyTo(p.coords.latitude, p.coords.longitude, 17),
+      () => flash('No pude obtener tu ubicación. Toca el mapa para elegir el lugar.'),
+      { enableHighAccuracy: true, timeout: 10000 }
+    );
+  };
+
+  function flash(msg) {
+    clearTimeout(toastTimer.current);
+    setToast(msg);
+    toastTimer.current = setTimeout(() => setToast(''), 5000);
+  }
+
+  // ---------- lista del panel ----------
+  const rows = useMemo(() => {
+    let list = cellList;
+    if (mode === 'need') list = list.filter((c) => (item === 'all' ? c.needs.length > 0 : c.state[item]?.k === 'need'));
+    else list = list.filter((c) => (item === 'all' ? c.gots.length > 0 : c.state[item]?.k === 'got'));
+    return [...list].sort((a, b) => (mode === 'need' ? a.lastTs - b.lastTs : b.lastGotTs - a.lastGotTs));
+  }, [cellList, mode, item]);
+
+  const stats = useMemo(() => {
+    const today = reports.filter((r) => isToday(r.ts));
+    const needCells = [...cells.values()].filter((c) => c.needs.length).length;
+    const counts = ITEMS.map((it) => ({ it, n: [...cells.values()].filter((c) => c.state[it]?.k === 'need').length })).filter((x) => x.n > 0).sort((a, b) => b.n - a.n);
+    return { today: today.length, todayZones: new Set(today.map((r) => cellKey(...cellOf(r.lat, r.lng)))).size, needCells, counts };
+  }, [reports, cells]);
+
+  const label = item === 'all' ? '' : item.toLowerCase();
+  const listTitle = mode === 'need' ? (item === 'all' ? 'Necesitan ayuda ahora' : `Necesitan ${label}`) : (item === 'all' ? 'Ya llegó ayuda' : `Ya llegó ${label}`);
+
+  const onFlag = async (id) => {
+    if (flagged.includes(id)) return;
+    const next = [...flagged, id];
+    setFlagged(next);
+    localStorage.setItem(FLAG_KEY, JSON.stringify(next));
+    try { await flagReport(id); } catch {}
+    flash('Gracias. Revisaremos ese aviso.');
+  };
+
+  const title = selName || (selCell?.place) || 'Sector seleccionado';
+
+  return (
+    <div className="app">
+      <aside className="panel">
+        <header className="head">
+          <div className="brand">
+            <h1>Ayuda Manta</h1>
+            <span className={`live ${isLive ? 'on' : ''}`}>{isLive ? 'En vivo' : 'Modo demostración'}</span>
+          </div>
+          <form className="search" onSubmit={onSearch} role="search">
+            <label htmlFor="q" className="sr">Buscar barrio, sector o calle</label>
+            <input id="q" type="search" placeholder="Buscar barrio, sector o calle" value={q} onChange={(e) => setQ(e.target.value)} autoComplete="off" />
+            <button type="submit" aria-label="Buscar"><Icon d={ICONS.search} /></button>
+          </form>
+        </header>
+
+        <div className="body">
+          {loadErr && <p className="warn">No se pudieron cargar los avisos. Revisa tu conexión e intenta de nuevo.</p>}
+
+          {results && !sel && (
+            <section>
+              <h2>Resultados</h2>
+              {searching && <p className="muted">Buscando…</p>}
+              {!searching && results.length === 0 && <p className="muted">No encontré ese lugar en Manta. Prueba con otro nombre o toca el mapa.</p>}
+              <ul className="list">
+                {results.map((r) => (
+                  <li key={r.id}>
+                    <button className="row" onClick={() => flyTo(r.lat, r.lng)}>
+                      <span className="rowmain"><strong>{r.name}</strong><span className="muted">{r.detail}</span></span>
+                      <Icon d={ICONS.pin} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+
+          {sel && (
+            <section className="detail">
+              <div className="detailhead">
+                <div>
+                  <p className="eyebrow">Sector</p>
+                  <h2 className="big">{title}</h2>
+                </div>
+                <button className="icon" onClick={() => setSel(null)} aria-label="Cerrar sector"><Icon d={ICONS.close} /></button>
+              </div>
+              <p className="muted">
+                {selCell ? `Último aviso ${timeFmt(selCell.lastTs)} · ${agoFmt(selCell.lastTs, now)}` : 'Todavía nadie ha avisado aquí.'}
+              </p>
+              {selCell?.needs.length > 0 && (
+                <div className="chips"><span className="tag red">Falta</span>{selCell.needs.map((n) => <span key={n} className="chip red">{n}</span>)}</div>
+              )}
+              {selCell?.gots.length > 0 && (
+                <div className="chips"><span className="tag green">Ya llegó</span>{selCell.gots.map((n) => <span key={n} className="chip green">{n}</span>)}</div>
+              )}
+              <button className="primary" onClick={() => setShowForm(true)}>Avisar en este sector</button>
+
+              {selCell && (
+                <>
+                  <h2>Avisos recientes</h2>
+                  <ul className="list">
+                    {selCell.reports.slice(0, 5).map((r) => (
+                      <li key={r.id} className="card">
+                        <strong>{timeFmt(r.ts)} <span className="muted">· {agoFmt(r.ts, now)}</span></strong>
+                        {r.got.length > 0 && <span className="g">Llegó: {r.got.join(', ')}</span>}
+                        {r.need.length > 0 && <span className="r">Falta: {r.need.join(', ')}</span>}
+                        {r.note && <span>“{r.note}”</span>}
+                        {r.ref && <span className="muted">Referencia: {r.ref}</span>}
+                        <button className="link" onClick={() => onFlag(r.id)} disabled={flagged.includes(r.id)}>
+                          {flagged.includes(r.id) ? 'Aviso reportado' : 'Reportar aviso falso'}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
+            </section>
+          )}
+
+          {!sel && !results && (
+            <section>
+              <div className="stats" aria-label="Resumen de hoy">
+                <div><strong>{stats.today}</strong><span>avisos hoy</span></div>
+                <div><strong>{stats.todayZones}</strong><span>sectores con aviso hoy</span></div>
+                <div><strong>{stats.needCells}</strong><span>sectores que aún necesitan</span></div>
+              </div>
+              {stats.counts.length > 0 && (
+                <p className="muted small">Lo que más falta: {stats.counts.slice(0, 3).map((c) => `${c.it} (${c.n})`).join(' · ')}</p>
+              )}
+              <h2>{listTitle}</h2>
+              {rows.length === 0 && <p className="muted">{mode === 'need' ? 'Ningún sector reporta esa falta por ahora.' : 'Todavía no hay entregas registradas.'}</p>}
+              <ul className="list">
+                {rows.map((c) => (
+                  <li key={c.key}>
+                    <button className="row" onClick={() => flyTo((c.i + 0.5) * 0.0016, (c.j + 0.5) * 0.0016, 17)}>
+                      <span className="rowmain">
+                        <strong>{c.place || 'Sector sin nombre'}</strong>
+                        <span className="muted">
+                          {[c.needs.length ? `Falta: ${c.needs.join(', ')}` : '', c.gots.length ? `Llegó: ${c.gots.join(', ')}` : ''].filter(Boolean).join(' · ')}
+                        </span>
+                        <span className="muted small">{agoFmt(mode === 'need' ? c.lastTs : c.lastGotTs, now)}</span>
+                      </span>
+                      <span className={`dot ${c.kind}`} aria-hidden="true" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+              <p className="muted small hint">Toca cualquier lugar del mapa para ver o registrar un sector. Cada cuadro mide unos 175 metros.</p>
+            </section>
+          )}
+        </div>
+
+        <footer className="credits">
+          <span>Página creada por</span>
+          <img src="/rotary.png" alt="Rotary Club de Manta Spondylus" height="30" />
+          <img src="/rotaract.png" alt="Rotaract Club de Umiña" height="30" />
+        </footer>
+      </aside>
+
+      <main className="mapwrap">
+        <div id="map" ref={mapEl} aria-label="Mapa de Manta" />
+        <div className="filters">
+          <div className="seg" role="group" aria-label="Qué mostrar en el mapa">
+            <button className={mode === 'need' ? 'on need' : ''} aria-pressed={mode === 'need'} onClick={() => setMode('need')}>Dónde falta</button>
+            <button className={mode === 'ok' ? 'on ok' : ''} aria-pressed={mode === 'ok'} onClick={() => setMode('ok')}>Dónde ya llegó</button>
+          </div>
+          <div className="itemrow" role="group" aria-label="Filtrar por tipo de ayuda">
+            {['all', ...ITEMS].map((it) => (
+              <button key={it} className={`pill ${item === it ? 'on' : ''}`} aria-pressed={item === it} onClick={() => setItem(it)}>
+                {it === 'all' ? 'Todo' : it}
+              </button>
+            ))}
+          </div>
+        </div>
+        <button className="locate" onClick={locate} aria-label="Usar mi ubicación"><Icon d={ICONS.locate} size={20} /></button>
+        <div className="legend" aria-hidden="true">
+          <span><i className="sw need" />Falta</span>
+          <span><i className="sw ok" />Llegó</span>
+          <span><i className="sw old" />Hace +3 h</span>
+        </div>
+        {toast && <div className="toast" role="status">{toast}</div>}
+      </main>
+
+      {showForm && sel && (
+        <ReportForm
+          sel={sel}
+          name={title}
+          onClose={() => setShowForm(false)}
+          onSent={(r) => {
+            setReports((prev) => (prev.some((x) => x.id === r.id) ? prev : [r, ...prev]));
+            setShowForm(false);
+            flash(`Listo. Quedó registrado a las ${timeFmt(r.ts)}. Gracias por ayudar.`);
+          }}
+          onError={flash}
+        />
+      )}
+    </div>
+  );
+}
+
+function ReportForm({ sel, name, onClose, onSent, onError }) {
+  const [got, setGot] = useState([]);
+  const [need, setNeed] = useState([]);
+  const [ref, setRef] = useState('');
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+
+  const toggle = (list, setList, other, setOther, it) => {
+    setList(list.includes(it) ? list.filter((x) => x !== it) : [...list, it]);
+    setOther(other.filter((x) => x !== it));
+  };
+
+  const submit = async (e) => {
+    e.preventDefault();
+    if (!got.length && !need.length && !note.trim()) { setErr('Elige qué llegó, qué falta o escribe un comentario.'); return; }
+    const last = Number(localStorage.getItem(LAST_KEY) || 0);
+    if (Date.now() - last < 20000) { setErr('Espera unos segundos antes de enviar otro aviso.'); return; }
+    setBusy(true);
+    try {
+      const r = await addReport({ lat: sel.lat, lng: sel.lng, got, need, note, ref, place: name === 'Sector seleccionado' ? '' : name });
+      localStorage.setItem(LAST_KEY, String(Date.now()));
+      onSent(r);
+    } catch {
+      setBusy(false);
+      onError('No se pudo enviar el aviso. Revisa tu conexión e intenta otra vez.');
+    }
+  };
+
+  return (
+    <div className="modal" role="dialog" aria-modal="true" aria-labelledby="ft">
+      <form className="sheet" onSubmit={submit}>
+        <div className="sheethead">
+          <button type="button" className="back" onClick={onClose}><Icon d={ICONS.back} /> Volver</button>
+          <h2 id="ft" className="big">{name === 'Sector seleccionado' ? 'Avisar en este sector' : `Avisar en ${name}`}</h2>
+          <p className="muted">La hora se guarda sola al enviar.</p>
+        </div>
+        <div className="sheetbody">
+          <fieldset>
+            <legend className="g">Ya llegó (toca lo que dejaste)</legend>
+            <div className="chips">
+              {ITEMS.map((it) => (
+                <button type="button" key={it} aria-pressed={got.includes(it)} className={`pill big green ${got.includes(it) ? 'on' : ''}`} onClick={() => toggle(got, setGot, need, setNeed, it)}>{got.includes(it) ? '✓ ' : ''}{it}</button>
+              ))}
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend className="r">Todavía falta (toca lo que se necesita)</legend>
+            <div className="chips">
+              {ITEMS.map((it) => (
+                <button type="button" key={it} aria-pressed={need.includes(it)} className={`pill big red ${need.includes(it) ? 'on' : ''}`} onClick={() => toggle(need, setNeed, got, setGot, it)}>{need.includes(it) ? '✓ ' : ''}{it}</button>
+              ))}
+            </div>
+          </fieldset>
+          <label className="field"><span>¿En qué parte exacta? <span className="muted">(opcional)</span></span>
+            <input value={ref} maxLength={120} onChange={(e) => setRef(e.target.value)} placeholder="Calle, manzana o referencia" />
+          </label>
+          <label className="field"><span>Comentario <span className="muted">(opcional)</span></span>
+            <textarea value={note} maxLength={280} onChange={(e) => setNote(e.target.value)} placeholder="Ej: entregué 60 almuerzos, pero faltan colchones" rows={3} />
+          </label>
+          {err && <p className="warn" role="alert">{err}</p>}
+        </div>
+        <div className="sheetfoot">
+          <button className="primary" type="submit" disabled={busy}>{busy ? 'Enviando…' : 'Enviar aviso'}</button>
+        </div>
+      </form>
+    </div>
+  );
+}
