@@ -3,7 +3,7 @@
 Mapa en vivo para coordinar la ayuda a los damnificados por las inundaciones en Manta:
 dónde **falta** ayuda y dónde **ya llegó**. Creada por Rotary Club de Manta Spondylus y Rotaract Club de Umiña.
 
-- Mapa real de Manta (OpenStreetMap, estilo oscuro de CARTO).
+- Mapa real de Manta (OpenStreetMap, oscurecido; opcional: estilo oscuro de MapTiler con `VITE_MAPTILER_KEY`).
 - Cada cuadro del mapa mide ~175 m: se puede avisar de un sector exacto de un barrio.
 - Se avisa qué **llegó** y qué **falta** (comida, agua, colchones, ropa, limpieza, medicinas). La hora se guarda sola.
 - Filtros por tipo de ayuda, resumen del día y botón "Reportar aviso falso" (con 3 reportes el aviso se oculta).
@@ -41,4 +41,4 @@ En [vercel.com](https://vercel.com): **Add New → Project →** importa el repo
 - La clave `anon` es pública por diseño: lo que protege los datos son las políticas RLS de `schema.sql`
   (se puede ver y enviar avisos; nadie puede editar ni borrar desde la página).
 - Los avisos se muestran de los últimos 7 días.
-- Nominatim y los mapas base tienen límites de uso: si la página tiene mucho tráfico, conviene un proveedor de mapas con llave propia.
+- Los mapas de OpenStreetMap y Nominatim tienen límites de uso: si la página tiene mucho tráfico, crea una llave gratis en MapTiler y ponla en `VITE_MAPTILER_KEY`.

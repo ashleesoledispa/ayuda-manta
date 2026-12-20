@@ -7,10 +7,11 @@ import {
 import { isLive, loadReports, addReport, flagReport, subscribe } from './data.js';
 
 const COLORS = {
-  need: { fill: '#ff5a5f', op: 0.55 },
-  ok: { fill: '#3ddc97', op: 0.5 },
-  old: { fill: '#f5b93a', op: 0.5 }
+  need: { fill: '#c0453d', op: 0.6 },
+  ok: { fill: '#3e8e69', op: 0.6 },
+  old: { fill: '#c8922f', op: 0.6 }
 };
+const MAPTILER_KEY = import.meta.env.VITE_MAPTILER_KEY;
 const FLAG_KEY = 'ayuda-manta-flagged';
 const LAST_KEY = 'ayuda-manta-last-send';
 
@@ -83,11 +84,18 @@ export default function App() {
   useEffect(() => {
     const m = L.map(mapEl.current, { zoomControl: false, minZoom: 11, maxZoom: 19, attributionControl: true })
       .setView(MANTA.center, MANTA.zoom);
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-      subdomains: 'abcd',
-      maxZoom: 20,
-      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>'
-    }).addTo(m);
+    if (MAPTILER_KEY) {
+      L.tileLayer(`https://api.maptiler.com/maps/dataviz-dark/{z}/{x}/{y}.png?key=${MAPTILER_KEY}`, {
+        maxZoom: 20, tileSize: 512, zoomOffset: -1,
+        attribution: '&copy; <a href="https://www.maptiler.com/copyright/">MapTiler</a> &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+      }).addTo(m);
+    } else {
+      // Sin llave: mapa de OpenStreetMap, oscurecido con CSS (ver .tiles-dark en styles.css)
+      L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19, className: 'tiles-dark',
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+      }).addTo(m);
+    }
     L.control.zoom({ position: 'bottomright' }).addTo(m);
     layer.current = L.layerGroup().addTo(m);
     selLayer.current = L.layerGroup().addTo(m);
