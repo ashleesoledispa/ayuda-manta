@@ -1,5 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
-import { ITEMS, startOfDay } from './lib.js';
+import { ITEMS, WINDOW_MS } from './lib.js';
 
 const url = import.meta.env.VITE_SUPABASE_URL;
 const key = import.meta.env.VITE_SUPABASE_ANON_KEY;
@@ -38,9 +38,9 @@ function demoLoad() {
 }
 
 export async function loadReports() {
-  if (!isLive) return demoLoad().map(norm).filter((r) => r.ts >= startOfDay(Date.now())).sort((a, b) => b.ts - a.ts);
-  // Los avisos son del día: solo se piden los de hoy (hora local)
-  const since = new Date(startOfDay(Date.now())).toISOString();
+  if (!isLive) return demoLoad().map(norm).filter((r) => r.ts >= Date.now() - WINDOW_MS).sort((a, b) => b.ts - a.ts);
+  // Los avisos duran 24 horas: solo se piden los de las últimas 24 h
+  const since = new Date(Date.now() - WINDOW_MS).toISOString();
   const { data, error } = await sb
     .from('reports')
     .select('id,created_at,lat,lng,got,need,note,ref,place')

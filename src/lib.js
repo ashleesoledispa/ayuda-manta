@@ -59,6 +59,7 @@ export function agoFmt(ts, now) {
   return `hace ${Math.floor(m / 1440)} d`;
 }
 
+export const WINDOW_MS = 24 * 60 * 60 * 1000; // los avisos duran 24 horas
 export const startOfDay = (ts) => { const d = new Date(ts); d.setHours(0, 0, 0, 0); return d.getTime(); };
 export const isToday = (ts) => new Date(ts).toDateString() === new Date().toDateString();
 

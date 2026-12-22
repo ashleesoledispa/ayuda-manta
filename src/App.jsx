@@ -3,7 +3,7 @@ import L from 'leaflet';
 import polygonClipping from 'polygon-clipping';
 import {
   ITEMS, MANTA, CELL, buildCells, kindFor, cellOf, cellKey, cellBounds,
-  timeFmt, agoFmt, startOfDay, searchPlaces, suggestPlaces, reversePlace
+  timeFmt, agoFmt, WINDOW_MS, searchPlaces, suggestPlaces, reversePlace
 } from './lib.js';
 import {
   isLive, loadReports, addReport, flagReport, subscribe,
@@ -104,9 +104,9 @@ export default function App() {
     return () => { off(); offC(); clearInterval(tick); };
   }, []);
 
-  // Los avisos son del día: a las 00:00 todo lo de ayer deja de verse solo.
-  const dayStart = startOfDay(now);
-  const todays = useMemo(() => reports.filter((r) => r.ts >= dayStart), [reports, dayStart]);
+  // Los avisos duran 24 horas: el que tenga más de 24 h deja de verse solo.
+  const since = now - WINDOW_MS;
+  const todays = useMemo(() => reports.filter((r) => r.ts >= since), [reports, since]);
   const cells = useMemo(() => buildCells(todays), [todays]);
   const cellList = useMemo(() => [...cells.values()].map((c) => ({ ...c, kind: kindFor(c, mode, item, now) })), [cells, mode, item, now]);
 
@@ -293,8 +293,8 @@ export default function App() {
   }, [todays, cells]);
 
   const label = item === 'all' ? '' : ` de ${item.toLowerCase()}`;
-  const listTitle = mode === 'need' ? `Dónde falta${label}` : mode === 'ok' ? `Dónde ya llegó${label}` : `Avisos de hoy${label}`;
-  const emptyMsg = mode === 'need' ? 'Hoy ningún sector reporta esa falta.' : mode === 'ok' ? 'Hoy todavía no hay entregas registradas.' : 'Hoy todavía no hay avisos. Toca el mapa para registrar el primero.';
+  const listTitle = mode === 'need' ? `Dónde falta${label}` : mode === 'ok' ? `Dónde ya llegó${label}` : `Avisos de las últimas 24 h${label}`;
+  const emptyMsg = mode === 'need' ? 'En las últimas 24 h ningún sector reporta esa falta.' : mode === 'ok' ? 'En las últimas 24 h no hay entregas registradas.' : 'No hay avisos en las últimas 24 h. Toca el mapa para registrar el primero.';
 
   const onFlag = async (id) => {
     if (flagged.includes(id)) return;
@@ -353,7 +353,7 @@ export default function App() {
               <p className="eyebrow">Sector</p>
               <h2 className="big">{title}</h2>
               <p className="muted">
-                {selCell ? `Último aviso de hoy: ${timeFmt(selCell.lastTs)} · ${agoFmt(selCell.lastTs, now)}` : 'Hoy nadie ha avisado aquí.'}
+                {selCell ? `Último aviso: ${timeFmt(selCell.lastTs)} · ${agoFmt(selCell.lastTs, now)}` : 'En las últimas 24 h nadie ha avisado aquí.'}
               </p>
               {selCell?.needs.length > 0 && <div className="chips"><span className="tag red">Falta</span>{needChips(selCell.needs, 'red')}</div>}
               {selCell?.gots.length > 0 && <div className="chips"><span className="tag green">Ya llegó</span>{needChips(selCell.gots, 'green')}</div>}
@@ -361,7 +361,7 @@ export default function App() {
 
               {selCell && (
                 <>
-                  <h2>Avisos de hoy</h2>
+                  <h2>Avisos de las últimas 24 h</h2>
                   <ul className="list">
                     {[...selCell.reports].sort((a, b) => b.ts - a.ts).slice(0, 20).map((r) => (
                       <li key={r.id} className="card">
@@ -383,12 +383,12 @@ export default function App() {
 
           {tab === 'avisos' && !sel && (
             <section>
-              <div className="stats" aria-label="Resumen de hoy">
-                <div><strong>{stats.today}</strong><span>avisos hoy</span></div>
+              <div className="stats" aria-label="Resumen de las últimas 24 horas">
+                <div><strong>{stats.today}</strong><span>avisos en 24 h</span></div>
                 <div><strong>{stats.needCells}</strong><span>sectores donde falta</span></div>
                 <div><strong>{stats.okCells}</strong><span>sectores con ayuda</span></div>
               </div>
-              <p className="muted small hint">Los avisos son del día: a las 00:00 el mapa se reinicia.</p>
+              <p className="muted small hint">Se muestran los avisos de las últimas 24 horas; los más viejos se borran solos.</p>
               <h2>{listTitle}</h2>
               {rows.length === 0 && <p className="muted">{emptyMsg}</p>}
               <ul className="list">
