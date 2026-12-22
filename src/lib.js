@@ -10,7 +10,7 @@ export const cellBounds = (i, j) => [[i * CELL, j * CELL], [(i + 1) * CELL, (j +
 
 export function buildCells(reports) {
   const map = new Map();
-  for (const r of reports) {
+  for (const r of [...reports].sort((a, b) => b.ts - a.ts)) {
     const [i, j] = cellOf(r.lat, r.lng);
     const key = cellKey(i, j);
     let c = map.get(key);
@@ -32,23 +32,20 @@ export function buildCells(reports) {
   return map;
 }
 
-// Color de un cuadro según el modo ("need" = dónde falta, "ok" = dónde ya llegó) y el producto filtrado.
+// Color de un cuadro según la vista:
+//  "all"  = vista general (rojo falta, verde llegó, amarillo llegó hace rato)
+//  "need" = solo dónde falta
+//  "ok"   = solo dónde ya llegó (verde reciente, amarillo hace rato)
 export function kindFor(c, mode, item, now) {
   const fresh = (ts) => (now - ts < FRESH_MS ? 'ok' : 'old');
-  if (mode === 'need') {
-    if (item === 'all') {
-      if (c.needs.length) return 'need';
-      if (c.gots.length) return fresh(c.lastGotTs);
-      return 'none';
-    }
-    const s = c.state[item];
-    if (s?.k === 'need') return 'need';
-    if (s?.k === 'got') return fresh(s.ts);
-    return 'none';
-  }
-  if (item === 'all') return c.gots.length ? fresh(c.lastGotTs) : 'none';
-  const s = c.state[item];
-  return s?.k === 'got' ? fresh(s.ts) : 'none';
+  const s = item === 'all' ? null : c.state[item];
+  const needs = item === 'all' ? c.needs.length > 0 : s?.k === 'need';
+  const got = item === 'all' ? c.gots.length > 0 : s?.k === 'got';
+  const gotTs = item === 'all' ? c.lastGotTs : s?.ts;
+  if (mode === 'need') return needs ? 'need' : 'none';
+  if (mode === 'ok') return got ? fresh(gotTs) : 'none';
+  if (needs) return 'need';
+  return got ? fresh(gotTs) : 'none';
 }
 
 export const timeFmt = (ts) =>
@@ -62,6 +59,7 @@ export function agoFmt(ts, now) {
   return `hace ${Math.floor(m / 1440)} d`;
 }
 
+export const startOfDay = (ts) => { const d = new Date(ts); d.setHours(0, 0, 0, 0); return d.getTime(); };
 export const isToday = (ts) => new Date(ts).toDateString() === new Date().toDateString();
 
 const NOM = 'https://nominatim.openstreetmap.org';

@@ -3,15 +3,19 @@ import L from 'leaflet';
 import polygonClipping from 'polygon-clipping';
 import {
   ITEMS, MANTA, CELL, buildCells, kindFor, cellOf, cellKey, cellBounds,
-  timeFmt, agoFmt, isToday, searchPlaces, suggestPlaces, reversePlace
+  timeFmt, agoFmt, startOfDay, searchPlaces, suggestPlaces, reversePlace
 } from './lib.js';
-import { isLive, loadReports, addReport, flagReport, subscribe } from './data.js';
+import {
+  isLive, loadReports, addReport, flagReport, subscribe,
+  loadCases, addCase, attendCase, flagCase, subscribeCases
+} from './data.js';
 
 const COLORS = {
   need: { fill: '#c0453d', op: 0.6 },
   ok: { fill: '#3e8e69', op: 0.6 },
   old: { fill: '#c8922f', op: 0.6 }
 };
+const BLUE = '#4aa3c7';
 const MAPTILER_KEY = import.meta.env.VITE_MAPTILER_KEY;
 // Redondea las esquinas de las zonas unidas para que se vean como manchas y no como cuadros
 function smooth(ring, rounds = 2) {
@@ -28,6 +32,7 @@ function smooth(ring, rounds = 2) {
 }
 const FLAG_KEY = 'ayuda-manta-flagged';
 const LAST_KEY = 'ayuda-manta-last-send';
+const FLAGC_KEY = 'ayuda-manta-flagged-cases';
 
 const Icon = ({ d, size = 18 }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -46,8 +51,19 @@ export default function App() {
   const [reports, setReports] = useState([]);
   const [loadErr, setLoadErr] = useState(false);
   const [now, setNow] = useState(Date.now());
-  const [mode, setMode] = useState('need');
+  const [tab, setTab] = useState('avisos'); // 'avisos' | 'bitacora'
+  const [mode, setMode] = useState('all'); // 'all' | 'need' | 'ok'
   const [item, setItem] = useState('all');
+  const [cases, setCases] = useState([]);
+  const [casesErr, setCasesErr] = useState(false);
+  const [selCaseId, setSelCaseId] = useState(null);
+  const [pin, setPin] = useState(null); // punto elegido para registrar una familia
+  const [pinName, setPinName] = useState('');
+  const [showCaseForm, setShowCaseForm] = useState(false);
+  const [confirmAttend, setConfirmAttend] = useState(false);
+  const [flaggedCases, setFlaggedCases] = useState(() => {
+    try { return JSON.parse(localStorage.getItem(FLAGC_KEY) || '[]'); } catch { return []; }
+  });
   const [sel, setSel] = useState(null); // { lat, lng, i, j }
   const [selName, setSelName] = useState('');
   const [q, setQ] = useState('');
@@ -68,16 +84,30 @@ export default function App() {
   const nameCache = useRef(new Map());
   const toastTimer = useRef(null);
   const selectRef = useRef(null);
+  const pinRef = useRef(null);
+  const tabRef = useRef('avisos');
+  const bodyRef = useRef(null);
+  const caseLayer = useRef(null);
+  const pinLayer = useRef(null);
+  tabRef.current = tab;
 
   // ---------- datos ----------
   useEffect(() => {
     loadReports().then(setReports).catch(() => setLoadErr(true));
     const off = subscribe((r) => setReports((prev) => (prev.some((x) => x.id === r.id) ? prev : [r, ...prev])));
+    loadCases().then(setCases).catch(() => setCasesErr(true));
+    const offC = subscribeCases(
+      (c) => setCases((prev) => (prev.some((x) => x.id === c.id) ? prev : [c, ...prev])),
+      (id) => setCases((prev) => prev.filter((x) => x.id !== id))
+    );
     const tick = setInterval(() => setNow(Date.now()), 60000);
-    return () => { off(); clearInterval(tick); };
+    return () => { off(); offC(); clearInterval(tick); };
   }, []);
 
-  const cells = useMemo(() => buildCells(reports), [reports]);
+  // Los avisos son del día: a las 00:00 todo lo de ayer deja de verse solo.
+  const dayStart = startOfDay(now);
+  const todays = useMemo(() => reports.filter((r) => r.ts >= dayStart), [reports, dayStart]);
+  const cells = useMemo(() => buildCells(todays), [todays]);
   const cellList = useMemo(() => [...cells.values()].map((c) => ({ ...c, kind: kindFor(c, mode, item, now) })), [cells, mode, item, now]);
 
   const selCell = sel ? cells.get(cellKey(sel.i, sel.j)) || null : null;
@@ -115,8 +145,10 @@ export default function App() {
     L.control.zoom({ position: 'bottomright' }).addTo(m);
     layer.current = L.layerGroup().addTo(m);
     selLayer.current = L.layerGroup().addTo(m);
+    caseLayer.current = L.layerGroup().addTo(m);
+    pinLayer.current = L.layerGroup().addTo(m);
     markerLayer.current = L.layerGroup().addTo(m);
-    m.on('click', (e) => selectRef.current(e.latlng.lat, e.latlng.lng));
+    m.on('click', (e) => (tabRef.current === 'avisos' ? selectRef : pinRef).current(e.latlng.lat, e.latlng.lng));
     map.current = m;
     const ro = new ResizeObserver(() => m.invalidateSize());
     ro.observe(mapEl.current);
@@ -127,6 +159,7 @@ export default function App() {
     if (!layer.current) return;
     const g = layer.current;
     g.clearLayers();
+    if (tab !== 'avisos') return;
     const styles = { none: { fill: '#6b6b70', op: 0.12 }, old: COLORS.old, ok: COLORS.ok, need: COLORS.need };
     for (const kind of ['none', 'old', 'ok', 'need']) {
       const polys = cellList.filter((c) => c.kind === kind).map((c) => {
@@ -142,17 +175,64 @@ export default function App() {
         style: { color: col.fill, weight: kind === 'none' ? 1 : 2, opacity: kind === 'none' ? 0.35 : 0.95, fillColor: col.fill, fillOpacity: col.op, lineJoin: 'round' }
       }).addTo(g);
     }
-  }, [cellList]);
+  }, [cellList, tab]);
 
   useEffect(() => {
     if (!selLayer.current) return;
     selLayer.current.clearLayers();
-    if (sel) L.rectangle(cellBounds(sel.i, sel.j), { interactive: false, color: '#ffffff', weight: 2, dashArray: '5 4', fill: false }).addTo(selLayer.current);
-  }, [sel]);
+    if (tab === 'avisos' && sel) L.rectangle(cellBounds(sel.i, sel.j), { interactive: false, color: '#ffffff', weight: 2, dashArray: '5 4', fill: false }).addTo(selLayer.current);
+  }, [sel, tab]);
+
+  // Bitácora: un punto celeste por familia registrada
+  const visibleCases = useMemo(
+    () => cases.filter((c) => item === 'all' || c.needs.includes(item)).sort((a, b) => b.ts - a.ts),
+    [cases, item]
+  );
+  useEffect(() => {
+    if (!caseLayer.current) return;
+    const g = caseLayer.current;
+    g.clearLayers();
+    if (tab !== 'bitacora') return;
+    for (const c of visibleCases) {
+      const on = c.id === selCaseId;
+      L.circleMarker([c.lat, c.lng], {
+        radius: on ? 12 : 9, color: on ? '#ffffff' : '#06222e', weight: on ? 3 : 2,
+        fillColor: BLUE, fillOpacity: 0.95, bubblingMouseEvents: false
+      }).on('click', () => selectCase(c.id)).addTo(g);
+    }
+  }, [visibleCases, tab, selCaseId]);
+  useEffect(() => {
+    if (!pinLayer.current) return;
+    pinLayer.current.clearLayers();
+    if (tab === 'bitacora' && pin) L.circleMarker([pin.lat, pin.lng], { radius: 10, color: BLUE, weight: 4, fillColor: '#ffffff', fillOpacity: 1, interactive: false }).addTo(pinLayer.current);
+  }, [pin, tab]);
+
+  // Al abrir o cerrar un detalle, el panel vuelve arriba (así el botón Volver siempre se ve)
+  useEffect(() => { bodyRef.current?.scrollTo({ top: 0 }); }, [tab, sel?.i, sel?.j, selCaseId, pin]);
+
+  const choosePin = (lat, lng) => {
+    setPin({ lat, lng });
+    setSelCaseId(null);
+    setOpen(false);
+    setPinName('');
+    reversePlace(lat, lng).then((n) => setPinName(n));
+  };
+  pinRef.current = choosePin;
+  function selectCase(id) {
+    const c = cases.find((x) => x.id === id);
+    setSelCaseId(id);
+    setPin(null);
+    setConfirmAttend(false);
+    if (c) map.current?.flyTo([c.lat, c.lng], Math.max(map.current.getZoom(), 17), { duration: 0.6 });
+  }
+  const switchTab = (t) => {
+    if (t === tab) return;
+    setTab(t); setSel(null); setSelCaseId(null); setPin(null); setOpen(false);
+  };
 
   const flyTo = (lat, lng, zoom = 17) => {
     map.current?.flyTo([lat, lng], Math.max(map.current.getZoom(), zoom), { duration: 0.8 });
-    select(lat, lng);
+    if (tabRef.current === 'avisos') select(lat, lng); else choosePin(lat, lng);
   };
 
   // ---------- búsqueda (sugerencias mientras escribes) ----------
@@ -197,23 +277,24 @@ export default function App() {
     toastTimer.current = setTimeout(() => setToast(''), 5000);
   }
 
-  // ---------- lista del panel ----------
+  // ---------- lista del panel (avisos) ----------
   const rows = useMemo(() => {
-    let list = cellList;
-    if (mode === 'need') list = list.filter((c) => (item === 'all' ? c.needs.length > 0 : c.state[item]?.k === 'need'));
-    else list = list.filter((c) => (item === 'all' ? c.gots.length > 0 : c.state[item]?.k === 'got'));
-    return [...list].sort((a, b) => (mode === 'need' ? a.lastTs - b.lastTs : b.lastGotTs - a.lastGotTs));
-  }, [cellList, mode, item]);
+    const ts = (c) => (mode === 'ok' ? c.lastGotTs : c.lastTs);
+    return cellList.filter((c) => c.kind !== 'none').sort((a, b) => ts(b) - ts(a));
+  }, [cellList, mode]);
 
   const stats = useMemo(() => {
-    const today = reports.filter((r) => isToday(r.ts));
-    const needCells = [...cells.values()].filter((c) => c.needs.length).length;
-    const counts = ITEMS.map((it) => ({ it, n: [...cells.values()].filter((c) => c.state[it]?.k === 'need').length })).filter((x) => x.n > 0).sort((a, b) => b.n - a.n);
-    return { today: today.length, todayZones: new Set(today.map((r) => cellKey(...cellOf(r.lat, r.lng)))).size, needCells, counts };
-  }, [reports, cells]);
+    const all = [...cells.values()];
+    return {
+      today: todays.length,
+      needCells: all.filter((c) => c.needs.length).length,
+      okCells: all.filter((c) => c.gots.length).length
+    };
+  }, [todays, cells]);
 
-  const label = item === 'all' ? '' : item.toLowerCase();
-  const listTitle = mode === 'need' ? (item === 'all' ? 'Necesitan ayuda ahora' : `Necesitan ${label}`) : (item === 'all' ? 'Ya llegó ayuda' : `Ya llegó ${label}`);
+  const label = item === 'all' ? '' : ` de ${item.toLowerCase()}`;
+  const listTitle = mode === 'need' ? `Dónde falta${label}` : mode === 'ok' ? `Dónde ya llegó${label}` : `Avisos de hoy${label}`;
+  const emptyMsg = mode === 'need' ? 'Hoy ningún sector reporta esa falta.' : mode === 'ok' ? 'Hoy todavía no hay entregas registradas.' : 'Hoy todavía no hay avisos. Toca el mapa para registrar el primero.';
 
   const onFlag = async (id) => {
     if (flagged.includes(id)) return;
@@ -223,8 +304,29 @@ export default function App() {
     try { await flagReport(id); } catch {}
     flash('Gracias. Revisaremos ese aviso.');
   };
+  const onFlagCase = async (id) => {
+    if (flaggedCases.includes(id)) return;
+    const next = [...flaggedCases, id];
+    setFlaggedCases(next);
+    localStorage.setItem(FLAGC_KEY, JSON.stringify(next));
+    try { await flagCase(id); } catch {}
+    flash('Gracias. Revisaremos ese registro.');
+  };
+  const onAttend = async (id) => {
+    try {
+      await attendCase(id);
+      setCases((prev) => prev.filter((x) => x.id !== id));
+      setSelCaseId(null);
+      setConfirmAttend(false);
+      flash('Listo. La familia ya no aparece en la bitácora.');
+    } catch { flash('No se pudo actualizar. Intenta otra vez.'); }
+  };
 
   const title = selName || (selCell?.place) || 'Sector seleccionado';
+  const selCase = selCaseId ? cases.find((c) => c.id === selCaseId) || null : null;
+  const pinTitle = pinName || 'Lugar elegido en el mapa';
+
+  const needChips = (arr, cls) => arr.map((n) => <span key={n} className={`chip ${cls}`}>{n}</span>);
 
   return (
     <div className="app">
@@ -234,36 +336,34 @@ export default function App() {
             <h1>Ayuda Manta</h1>
             <span className={`live ${isLive ? 'on' : ''}`}>{isLive ? 'En vivo' : 'Modo demostración'}</span>
           </div>
+          <div className="tabs" role="tablist" aria-label="Módulos">
+            <button role="tab" aria-selected={tab === 'avisos'} className={tab === 'avisos' ? 'on' : ''} onClick={() => switchTab('avisos')}>Avisos</button>
+            <button role="tab" aria-selected={tab === 'bitacora'} className={tab === 'bitacora' ? 'on blue' : ''} onClick={() => switchTab('bitacora')}>Bitácora{cases.length ? ` (${cases.length})` : ''}</button>
+          </div>
         </header>
 
-        <div className="body">
-          {loadErr && <p className="warn">No se pudieron cargar los avisos. Revisa tu conexión e intenta de nuevo.</p>}
+        <div className="body" ref={bodyRef}>
+          {tab === 'avisos' && loadErr && <p className="warn">No se pudieron cargar los avisos. Revisa tu conexión e intenta de nuevo.</p>}
+          {tab === 'bitacora' && casesErr && <p className="warn">La bitácora todavía no está activada en la base de datos. Falta ejecutar bitacora.sql en Supabase.</p>}
 
-          {sel && (
+          {/* ======== AVISOS ======== */}
+          {tab === 'avisos' && sel && (
             <section className="detail">
-              <div className="detailhead">
-                <div>
-                  <p className="eyebrow">Sector</p>
-                  <h2 className="big">{title}</h2>
-                </div>
-                <button className="icon" onClick={() => setSel(null)} aria-label="Cerrar sector"><Icon d={ICONS.close} /></button>
-              </div>
+              <button className="backbar" onClick={() => setSel(null)}><Icon d={ICONS.back} /> Volver a la lista</button>
+              <p className="eyebrow">Sector</p>
+              <h2 className="big">{title}</h2>
               <p className="muted">
-                {selCell ? `Último aviso ${timeFmt(selCell.lastTs)} · ${agoFmt(selCell.lastTs, now)}` : 'Todavía nadie ha avisado aquí.'}
+                {selCell ? `Último aviso de hoy: ${timeFmt(selCell.lastTs)} · ${agoFmt(selCell.lastTs, now)}` : 'Hoy nadie ha avisado aquí.'}
               </p>
-              {selCell?.needs.length > 0 && (
-                <div className="chips"><span className="tag red">Falta</span>{selCell.needs.map((n) => <span key={n} className="chip red">{n}</span>)}</div>
-              )}
-              {selCell?.gots.length > 0 && (
-                <div className="chips"><span className="tag green">Ya llegó</span>{selCell.gots.map((n) => <span key={n} className="chip green">{n}</span>)}</div>
-              )}
+              {selCell?.needs.length > 0 && <div className="chips"><span className="tag red">Falta</span>{needChips(selCell.needs, 'red')}</div>}
+              {selCell?.gots.length > 0 && <div className="chips"><span className="tag green">Ya llegó</span>{needChips(selCell.gots, 'green')}</div>}
               <button className="primary" onClick={() => setShowForm(true)}>Avisar en este sector</button>
 
               {selCell && (
                 <>
-                  <h2>Avisos recientes</h2>
+                  <h2>Avisos de hoy</h2>
                   <ul className="list">
-                    {selCell.reports.slice(0, 5).map((r) => (
+                    {[...selCell.reports].sort((a, b) => b.ts - a.ts).slice(0, 20).map((r) => (
                       <li key={r.id} className="card">
                         <strong>{timeFmt(r.ts)} <span className="muted">· {agoFmt(r.ts, now)}</span></strong>
                         {r.got.length > 0 && <span className="g">Llegó: {r.got.join(', ')}</span>}
@@ -281,18 +381,16 @@ export default function App() {
             </section>
           )}
 
-          {!sel && (
+          {tab === 'avisos' && !sel && (
             <section>
               <div className="stats" aria-label="Resumen de hoy">
                 <div><strong>{stats.today}</strong><span>avisos hoy</span></div>
-                <div><strong>{stats.todayZones}</strong><span>sectores con aviso hoy</span></div>
-                <div><strong>{stats.needCells}</strong><span>sectores que aún necesitan</span></div>
+                <div><strong>{stats.needCells}</strong><span>sectores donde falta</span></div>
+                <div><strong>{stats.okCells}</strong><span>sectores con ayuda</span></div>
               </div>
-              {stats.counts.length > 0 && (
-                <p className="muted small">Lo que más falta: {stats.counts.slice(0, 3).map((c) => `${c.it} (${c.n})`).join(' · ')}</p>
-              )}
+              <p className="muted small hint">Los avisos son del día: a las 00:00 el mapa se reinicia.</p>
               <h2>{listTitle}</h2>
-              {rows.length === 0 && <p className="muted">{mode === 'need' ? 'Ningún sector reporta esa falta por ahora.' : 'Todavía no hay entregas registradas.'}</p>}
+              {rows.length === 0 && <p className="muted">{emptyMsg}</p>}
               <ul className="list">
                 {rows.map((c) => (
                   <li key={c.key}>
@@ -302,14 +400,75 @@ export default function App() {
                         <span className="muted">
                           {[c.needs.length ? `Falta: ${c.needs.join(', ')}` : '', c.gots.length ? `Llegó: ${c.gots.join(', ')}` : ''].filter(Boolean).join(' · ')}
                         </span>
-                        <span className="muted small">{agoFmt(mode === 'need' ? c.lastTs : c.lastGotTs, now)}</span>
+                        <span className="muted small">{agoFmt(mode === 'ok' ? c.lastGotTs : c.lastTs, now)}</span>
                       </span>
                       <span className={`dot ${c.kind}`} aria-hidden="true" />
                     </button>
                   </li>
                 ))}
               </ul>
-              <p className="muted small hint">Toca cualquier lugar del mapa para ver o registrar un sector. Cada zona se marca de a unos 130 metros.</p>
+              <p className="muted small hint">Toca un lugar del mapa para ver o registrar un aviso.</p>
+            </section>
+          )}
+
+          {/* ======== BITÁCORA ======== */}
+          {tab === 'bitacora' && selCase && (
+            <section className="detail">
+              <button className="backbar" onClick={() => setSelCaseId(null)}><Icon d={ICONS.back} /> Volver a la lista</button>
+              <p className="eyebrow blue">Familia</p>
+              <h2 className="big">{selCase.name}</h2>
+              <p className="muted">{selCase.members} {selCase.members === 1 ? 'persona' : 'personas'} · registrada {timeFmt(selCase.ts)} · {agoFmt(selCase.ts, now)}</p>
+              <div className="chips"><span className="tag blue">Necesitan</span>{needChips(selCase.needs, 'blue')}</div>
+              {selCase.note && <p className="quote">“{selCase.note}”</p>}
+              {selCase.ref && <p className="muted">Referencia: {selCase.ref}</p>}
+              {selCase.place && <p className="muted">Sector: {selCase.place}</p>}
+              {!confirmAttend ? (
+                <button className="primary" onClick={() => setConfirmAttend(true)}>Ya fue atendida</button>
+              ) : (
+                <div className="confirm">
+                  <p>¿Ya recibieron lo que necesitaban? Dejará de aparecer en la bitácora.</p>
+                  <button className="primary" onClick={() => onAttend(selCase.id)}>Sí, ya fue atendida</button>
+                  <button className="ghost" onClick={() => setConfirmAttend(false)}>Cancelar</button>
+                </div>
+              )}
+              <button className="link" onClick={() => onFlagCase(selCase.id)} disabled={flaggedCases.includes(selCase.id)}>
+                {flaggedCases.includes(selCase.id) ? 'Registro reportado' : 'Reportar dato falso'}
+              </button>
+            </section>
+          )}
+
+          {tab === 'bitacora' && !selCase && pin && (
+            <section className="detail">
+              <button className="backbar" onClick={() => setPin(null)}><Icon d={ICONS.back} /> Cancelar</button>
+              <p className="eyebrow blue">Nueva familia</p>
+              <h2 className="big">{pinTitle}</h2>
+              <p className="muted">Este es el lugar que marcaste en el mapa. Si no es exacto, toca otro punto.</p>
+              <button className="primary blue" onClick={() => setShowCaseForm(true)}>Registrar familia aquí</button>
+            </section>
+          )}
+
+          {tab === 'bitacora' && !selCase && !pin && (
+            <section>
+              <div className="howto">
+                <strong>Para registrar una familia</strong>
+                <span>Toca en el mapa el lugar donde está y completa sus datos.</span>
+              </div>
+              <h2>Familias registradas{item === 'all' ? '' : ` que necesitan ${item.toLowerCase()}`} ({visibleCases.length})</h2>
+              {visibleCases.length === 0 && !casesErr && <p className="muted">Todavía no hay familias registradas{item === 'all' ? '' : ' con esa necesidad'}.</p>}
+              <ul className="list">
+                {visibleCases.map((c) => (
+                  <li key={c.id}>
+                    <button className="row" onClick={() => selectCase(c.id)}>
+                      <span className="rowmain">
+                        <strong>{c.name} · {c.members} {c.members === 1 ? 'persona' : 'personas'}</strong>
+                        <span className="muted">Necesitan: {c.needs.join(', ')}</span>
+                        <span className="muted small">{c.place ? `${c.place} · ` : ''}{agoFmt(c.ts, now)}</span>
+                      </span>
+                      <span className="dot blue" aria-hidden="true" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
             </section>
           )}
         </div>
@@ -347,25 +506,35 @@ export default function App() {
             )}
           </div>
           <div className="chiprows">
-          <div className="seg" role="group" aria-label="Qué mostrar en el mapa">
-            <button className={mode === 'need' ? 'on need' : ''} aria-pressed={mode === 'need'} onClick={() => setMode('need')}>Dónde falta</button>
-            <button className={mode === 'ok' ? 'on ok' : ''} aria-pressed={mode === 'ok'} onClick={() => setMode('ok')}>Dónde ya llegó</button>
-          </div>
-          <div className="itemrow" role="group" aria-label="Filtrar por tipo de ayuda">
-            {['all', ...ITEMS].map((it) => (
-              <button key={it} className={`pill ${item === it ? 'on' : ''}`} aria-pressed={item === it} onClick={() => setItem(it)}>
-                {it === 'all' ? 'Todo' : it}
-              </button>
-            ))}
-          </div>
+            {tab === 'avisos' && (
+              <div className="seg three" role="group" aria-label="Qué mostrar en el mapa">
+                <button className={mode === 'all' ? 'on' : ''} aria-pressed={mode === 'all'} onClick={() => setMode('all')}>General</button>
+                <button className={mode === 'need' ? 'on need' : ''} aria-pressed={mode === 'need'} onClick={() => setMode('need')}>Dónde falta</button>
+                <button className={mode === 'ok' ? 'on ok' : ''} aria-pressed={mode === 'ok'} onClick={() => setMode('ok')}>Dónde ya llegó</button>
+              </div>
+            )}
+            <div className="itemrow" role="group" aria-label="Filtrar por tipo de ayuda">
+              {['all', ...ITEMS].map((it) => (
+                <button key={it} className={`pill ${item === it ? 'on' : ''}`} aria-pressed={item === it} onClick={() => setItem(it)}>
+                  {it === 'all' ? 'Todo' : it}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
         <button className="locate" onClick={locate} aria-label="Usar mi ubicación"><Icon d={ICONS.locate} size={20} /></button>
         <div className="legend" aria-hidden="true">
-          <span><i className="sw need" />Falta</span>
-          <span><i className="sw ok" />Llegó</span>
-          <span><i className="sw old" />Hace +3 h</span>
+          {tab === 'avisos' ? (
+            <>
+              <span><i className="sw need" />Falta</span>
+              <span><i className="sw ok" />Llegó</span>
+              <span><i className="sw old" />Hace +3 h</span>
+            </>
+          ) : (
+            <span><i className="sw blue" />Familia registrada</span>
+          )}
         </div>
+        {tab === 'bitacora' && !pin && !selCase && <div className="maphint">Toca el mapa para marcar dónde está una familia</div>}
         {toast && <div className="toast" role="status">{toast}</div>}
       </main>
 
@@ -378,6 +547,22 @@ export default function App() {
             setReports((prev) => (prev.some((x) => x.id === r.id) ? prev : [r, ...prev]));
             setShowForm(false);
             flash(`Listo. Quedó registrado a las ${timeFmt(r.ts)}. Gracias por ayudar.`);
+          }}
+          onError={flash}
+        />
+      )}
+
+      {showCaseForm && pin && (
+        <CaseForm
+          pin={pin}
+          name={pinName}
+          onClose={() => setShowCaseForm(false)}
+          onSent={(c) => {
+            setCases((prev) => (prev.some((x) => x.id === c.id) ? prev : [c, ...prev]));
+            setShowCaseForm(false);
+            setPin(null);
+            setSelCaseId(c.id);
+            flash('Listo. La familia quedó registrada en la bitácora.');
           }}
           onError={flash}
         />
@@ -450,6 +635,81 @@ function ReportForm({ sel, name, onClose, onSent, onError }) {
         </div>
         <div className="sheetfoot">
           <button className="primary" type="submit" disabled={busy}>{busy ? 'Enviando…' : 'Enviar aviso'}</button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+function CaseForm({ pin, name, onClose, onSent, onError }) {
+  const [who, setWho] = useState('');
+  const [members, setMembers] = useState('');
+  const [phone, setPhone] = useState('');
+  const [needs, setNeeds] = useState([]);
+  const [ref, setRef] = useState('');
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+
+  const submit = async (e) => {
+    e.preventDefault();
+    const n = parseInt(members, 10);
+    if (who.trim().length < 2) { setErr('Escribe el nombre de la persona o familia.'); return; }
+    if (!n || n < 1 || n > 40) { setErr('Escribe cuántas personas son (de 1 a 40).'); return; }
+    if (!needs.length) { setErr('Elige al menos una cosa que necesiten.'); return; }
+    if (phone.trim() && phone.replace(/\D/g, '').length < 6) { setErr('Revisa el teléfono o déjalo vacío.'); return; }
+    const last = Number(localStorage.getItem(LAST_KEY) || 0);
+    if (Date.now() - last < 20000) { setErr('Espera unos segundos antes de registrar otro caso.'); return; }
+    setBusy(true);
+    try {
+      const c = await addCase({ lat: pin.lat, lng: pin.lng, name: who, members: n, phone, needs, note, ref, place: name });
+      localStorage.setItem(LAST_KEY, String(Date.now()));
+      onSent(c);
+    } catch {
+      setBusy(false);
+      onError('No se pudo registrar. Revisa tu conexión e intenta otra vez.');
+    }
+  };
+
+  return (
+    <div className="modal" role="dialog" aria-modal="true" aria-labelledby="ct">
+      <form className="sheet" onSubmit={submit}>
+        <div className="sheethead">
+          <button type="button" className="back" onClick={onClose}><Icon d={ICONS.back} /> Volver</button>
+          <h2 id="ct" className="big">Registrar familia</h2>
+          <p className="muted">{name || 'Lugar elegido en el mapa'}</p>
+        </div>
+        <div className="sheetbody">
+          <label className="field"><span>Nombre de la persona o familia</span>
+            <input value={who} maxLength={80} onChange={(e) => setWho(e.target.value)} placeholder="Ej: Familia Zambrano" autoComplete="off" />
+            <span className="muted small">Este nombre se mostrará en la página.</span>
+          </label>
+          <label className="field"><span>¿Cuántas personas son?</span>
+            <input type="number" inputMode="numeric" min="1" max="40" value={members} onChange={(e) => setMembers(e.target.value)} placeholder="Ej: 5" />
+          </label>
+          <fieldset>
+            <legend className="b">¿Qué necesitan? (toca lo que haga falta)</legend>
+            <div className="chips">
+              {ITEMS.map((it) => (
+                <button type="button" key={it} aria-pressed={needs.includes(it)} className={`pill big blue ${needs.includes(it) ? 'on' : ''}`}
+                  onClick={() => setNeeds(needs.includes(it) ? needs.filter((x) => x !== it) : [...needs, it])}>{needs.includes(it) ? '✓ ' : ''}{it}</button>
+              ))}
+            </div>
+          </fieldset>
+          <label className="field"><span>Teléfono de contacto <span className="muted">(opcional)</span></span>
+            <input type="tel" inputMode="tel" value={phone} maxLength={20} onChange={(e) => setPhone(e.target.value)} placeholder="Ej: 0991234567" />
+            <span className="muted small">No se muestra en la página. Solo lo ven los coordinadores.</span>
+          </label>
+          <label className="field"><span>¿En qué parte exacta? <span className="muted">(opcional)</span></span>
+            <input value={ref} maxLength={120} onChange={(e) => setRef(e.target.value)} placeholder="Calle, manzana o referencia" />
+          </label>
+          <label className="field"><span>Comentario <span className="muted">(opcional)</span></span>
+            <textarea value={note} maxLength={280} onChange={(e) => setNote(e.target.value)} placeholder="Ej: hay una persona mayor y dos niños pequeños" rows={3} />
+          </label>
+          {err && <p className="warn" role="alert">{err}</p>}
+        </div>
+        <div className="sheetfoot">
+          <button className="primary blue" type="submit" disabled={busy}>{busy ? 'Guardando…' : 'Guardar en la bitácora'}</button>
         </div>
       </form>
     </div>

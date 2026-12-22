@@ -1,5 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
-import { ITEMS } from './lib.js';
+import { ITEMS, startOfDay } from './lib.js';
 
 const url = import.meta.env.VITE_SUPABASE_URL;
 const key = import.meta.env.VITE_SUPABASE_ANON_KEY;
@@ -38,8 +38,9 @@ function demoLoad() {
 }
 
 export async function loadReports() {
-  if (!isLive) return demoLoad().map(norm).sort((a, b) => b.ts - a.ts);
-  const since = new Date(Date.now() - 7 * 24 * 3600 * 1000).toISOString();
+  if (!isLive) return demoLoad().map(norm).filter((r) => r.ts >= startOfDay(Date.now())).sort((a, b) => b.ts - a.ts);
+  // Los avisos son del día: solo se piden los de hoy (hora local)
+  const since = new Date(startOfDay(Date.now())).toISOString();
   const { data, error } = await sb
     .from('reports')
     .select('id,created_at,lat,lng,got,need,note,ref,place')
@@ -81,6 +82,96 @@ export function subscribe(onInsert) {
   const ch = sb
     .channel('reports-live')
     .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'reports' }, (p) => onInsert(norm(p.new)))
+    .subscribe();
+  return () => sb.removeChannel(ch);
+}
+
+// ---------- BITÁCORA (familias) ----------
+const normCase = (r) => ({
+  id: r.id,
+  ts: Date.parse(r.created_at),
+  lat: r.lat,
+  lng: r.lng,
+  name: r.name,
+  members: r.members,
+  needs: r.needs || [],
+  note: r.note || '',
+  ref: r.ref || '',
+  place: r.place || ''
+});
+
+const CASES_KEY = 'ayuda-manta-cases-v1';
+function casesDemo() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(CASES_KEY) || 'null');
+    if (saved) return saved;
+  } catch {}
+  const m = (min) => new Date(Date.now() - min * 60000).toISOString();
+  const seed = [
+    { id: 'c1', created_at: m(50), lat: -0.9631, lng: -80.7142, name: 'Familia de ejemplo', members: 5, needs: ['Colchones', 'Ropa'], note: 'Dato de ejemplo', ref: '', place: 'Dato de ejemplo' }
+  ];
+  localStorage.setItem(CASES_KEY, JSON.stringify(seed));
+  return seed;
+}
+
+export async function loadCases() {
+  if (!isLive) return casesDemo().map(normCase).sort((a, b) => b.ts - a.ts);
+  const { data, error } = await sb
+    .from('cases')
+    .select('id,created_at,lat,lng,name,members,needs,note,ref,place')
+    .is('attended_at', null)
+    .order('created_at', { ascending: false })
+    .limit(1000);
+  if (error) throw error;
+  return data.map(normCase);
+}
+
+export async function addCase(c) {
+  const payload = {
+    lat: +c.lat.toFixed(6),
+    lng: +c.lng.toFixed(6),
+    name: c.name.trim().slice(0, 80),
+    members: Math.max(1, Math.min(40, Math.round(c.members))),
+    needs: c.needs.filter((x) => ITEMS.includes(x)),
+    note: c.note.trim().slice(0, 280) || null,
+    ref: c.ref.trim().slice(0, 120) || null,
+    place: (c.place || '').slice(0, 160) || null
+  };
+  if (!isLive) {
+    const row = { id: 'c' + Date.now(), created_at: new Date().toISOString(), ...payload };
+    localStorage.setItem(CASES_KEY, JSON.stringify([row, ...casesDemo()]));
+    return normCase(row);
+  }
+  const { data, error } = await sb.from('cases').insert(payload).select().single();
+  if (error) throw error;
+  const phone = (c.phone || '').trim();
+  if (phone.length >= 6) {
+    // El teléfono va a otra tabla que la página no puede leer. Si falla, el caso igual queda guardado.
+    await sb.from('case_contacts').insert({ case_id: data.id, phone: phone.slice(0, 20) });
+  }
+  return normCase(data);
+}
+
+export async function attendCase(id) {
+  if (!isLive) {
+    localStorage.setItem(CASES_KEY, JSON.stringify(casesDemo().filter((x) => x.id !== id)));
+    return;
+  }
+  const { error } = await sb.rpc('attend_case', { case_id: id });
+  if (error) throw error;
+}
+
+export async function flagCase(id) {
+  if (!isLive) return;
+  await sb.rpc('flag_case', { case_id: id });
+}
+
+export function subscribeCases(onInsert, onGone) {
+  if (!isLive) return () => {};
+  const ch = sb
+    .channel('cases-live')
+    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'cases' }, (p) => onInsert(normCase(p.new)))
+    .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'cases' }, (p) => { if (p.new.attended_at) onGone(p.new.id); })
     .subscribe();
   return () => sb.removeChannel(ch);
 }
